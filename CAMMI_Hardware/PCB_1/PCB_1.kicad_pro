@@ -488,7 +488,7 @@
     "pinned_symbol_libs": []
   },
   "meta": {
-    "filename": "CAMMI.kicad_pro",
+    "filename": "PCB_1.kicad_pro",
     "version": 3
   },
   "net_settings": {
@@ -649,25 +649,25 @@
     "meta": {
       "version": 1
     },
-    "page_layout_descr_file": "empty.kicad_wks",
+    "page_layout_descr_file": "",
     "plot_directory": "",
     "reuse_designators": true,
     "subpart_first_id": 65,
     "subpart_id_separator": 0,
     "top_level_sheets": [
       {
-        "filename": "CAMMI.kicad_sch",
-        "name": "",
-        "uuid": "5f7c3921-bcf8-49a6-a9f3-2bddb1d1d392"
+        "filename": "PCB_1.kicad_sch",
+        "name": "PCB_1",
+        "uuid": "0867e3b3-037a-4c4d-934d-77fa00feb35e"
       }
     ],
-    "used_designators": "U1-3",
+    "used_designators": "J1",
     "variants": []
   },
   "sheets": [
     [
-      "5f7c3921-bcf8-49a6-a9f3-2bddb1d1d392",
-      ""
+      "0867e3b3-037a-4c4d-934d-77fa00feb35e",
+      "PCB_1"
     ]
   ],
   "text_variables": {},

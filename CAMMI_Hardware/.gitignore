@@ -1,0 +1,44 @@
+# ==========================================
+# KiCad Project Local & User Preferences
+# ==========================================
+# User-specific local settings (window layout, zoom, active layers, grid)
+*.kicad_prl
+
+# ==========================================
+# KiCad Locks, Backups & Autosaves
+# ==========================================
+# File lock files
+*.lck
+~*
+
+# Project backups and autosave files
+*-backups/
+_autosave-*
+_restore_backup_*/
+*.bak
+*.kicad_pcb-bak
+*.kicad_sch-bak
+*.bck
+
+# KiCad built-in and extension history folders
+.history/
+
+# ==========================================
+# KiCad Caches & Temporary Files
+# ==========================================
+fp-info-cache
+
+# ==========================================
+# KiCad Reports (DRC / ERC)
+# ==========================================
+*.rpt
+*.drc
+
+# ==========================================
+# Fabrication & Output Files (Optional)
+# ==========================================
+# Uncomment these if you generate plots/gerbers locally and don't want them in git
+# gerber/
+# plots/
+# *.gbr
+# *.drl
