@@ -13,6 +13,9 @@
  *  2. Joystick & Mode Switch:
  *     - SW (Mode toggle: Active vs Typing Locked): GPIO 41 (Active-Low)
  *     - Y (Scroll): GPIO 1 (Pin 38 on ESP32-S3 DevKitC-1, ADC1 Channel 0)
+ *     - LEFT click:  GPIO 39 (Active-Low, internal pull-up, LED indicator in button branch)
+ *     - RIGHT click: GPIO 40 (Active-Low, internal pull-up, LED indicator in button branch)
+ *       NOTE: GPIO 35/36/37 are NOT usable on the N16R8 module (wired to octal PSRAM).
  *  3. OLED Display (SSD1306 128x64 I2C):
  *     - SDA: GPIO 4
  *     - SCL: GPIO 5
@@ -26,7 +29,7 @@
  * FreeRTOS Multi-Core Architecture:
  *  - Core 1:
  *      * imu_sensor_task (Prio 10): 500 Hz DRDY ISR notification, 6-DOF complementary filter, cursor deltas.
- *      * input_poll_task (Prio 6): 50 Hz button debounce & ADC1 joystick polling.
+ *      * input_poll_task (Prio 6): 200 Hz click-button debounce, 50 Hz mode switch & ADC1 joystick polling.
  *      * oled_ui_task    (Prio 2): 10 Hz SSD1306 framebuffer dashboard rendering.
  *  - Core 0:
  *      * ble_hid_tx_task (Prio 5): 100 Hz (10 ms) decoupled delta consumption, BLE HID report transmission, and serial telemetry.
@@ -86,6 +89,25 @@ static const char *TAG = "CAMMI_DEMO";
 #define JOY_ADC_UNIT        ADC_UNIT_1
 #define JOY_ADC_CHANNEL     ADC_CHANNEL_0   // GPIO 1 (Pin 38 on DevKitC-1 header)
 
+// Left / Right click buttons (active-low: button shorts pin to GND when pressed)
+// Do NOT move these to GPIO 35/36/37: on ESP32-S3-N16R8 those pins drive the octal PSRAM.
+// Also avoid strapping pins (0, 3, 45, 46), USB (19, 20), UART0 (43, 44) and flash (26-32).
+#define PIN_BTN_LEFT        GPIO_NUM_39
+#define PIN_BTN_RIGHT       GPIO_NUM_40
+
+// HID button bitmap (matches report descriptor: bit0 = Button 1 = Left, bit1 = Button 2 = Right)
+#define HID_BTN_LEFT        0x01
+#define HID_BTN_RIGHT       0x02
+
+// Click timing
+#define BTN_SCAN_PERIOD_MS      5       // 200 Hz button scan
+#define BTN_DEBOUNCE_SAMPLES    3       // state must be stable for 3 scans (15 ms) to register
+#define CLICK_FREEZE_US         80000   // freeze cursor 80 ms around each press/release (kills click jitter)
+
+// pdMS_TO_TICKS(5) is 0 at the ESP-IDF default 100 Hz tick, which would break vTaskDelayUntil().
+// Set CONFIG_FREERTOS_HZ=1000 in menuconfig for a true 5 ms scan; this guard keeps it >= 1 tick.
+#define BTN_SCAN_TICKS  ((pdMS_TO_TICKS(BTN_SCAN_PERIOD_MS) > 0) ? pdMS_TO_TICKS(BTN_SCAN_PERIOD_MS) : 1)
+
 /* =========================================================================
  * 2. MPU-6500 REGISTER MAP
  * ========================================================================= */
@@ -117,6 +139,8 @@ typedef struct {
     uint8_t who_am_i;
     bool imu_online;
     uint32_t drdy_count;
+    uint8_t buttons;            // Debounced HID button bitmap (HID_BTN_LEFT | HID_BTN_RIGHT)
+    int64_t freeze_until_us;    // Cursor deltas are discarded until this timestamp (click jitter guard)
 } system_state_t;
 
 static portMUX_TYPE s_state_spinlock = portMUX_INITIALIZER_UNLOCKED;
@@ -130,7 +154,9 @@ static system_state_t s_state = {
     .active_mode = true,
     .who_am_i = 0x00,
     .imu_online = false,
-    .drdy_count = 0
+    .drdy_count = 0,
+    .buttons = 0,
+    .freeze_until_us = 0
 };
 
 static spi_device_handle_t s_imu_spi = NULL;
@@ -414,17 +440,21 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
 
 #pragma GCC diagnostic pop
 
-// Send standard 4-byte mouse notification to connected BLE host
-static void ble_mouse_send_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t scroll)
+// Send standard 4-byte mouse notification to connected BLE host.
+// Returns true only if NimBLE accepted the notification, so the caller can retry
+// button-state changes (a lost RELEASE report = a "stuck" click on the host).
+static bool ble_mouse_send_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t scroll)
 {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_hid_input_handle == 0) {
-        return;
+        return false;
     }
     uint8_t report[4] = { buttons, (uint8_t)dx, (uint8_t)dy, (uint8_t)scroll };
     struct os_mbuf *om = ble_hs_mbuf_from_flat(report, sizeof(report));
-    if (om != NULL) {
-        ble_gatts_notify_custom(s_conn_handle, s_hid_input_handle, om);
+    if (om == NULL) {
+        return false;
     }
+    // ble_gatts_notify_custom() consumes the mbuf even on failure
+    return ble_gatts_notify_custom(s_conn_handle, s_hid_input_handle, om) == 0;
 }
 
 static void ble_hid_advertise(void)
@@ -785,7 +815,8 @@ static void imu_sensor_task(void *arg)
         s_state.pitch_deg = pitch;
         s_state.roll_deg  = roll;
         s_state.drdy_count++;
-        if (s_state.active_mode) {
+        // Skip cursor motion while frozen around a click edge (pressing a button jerks the hand)
+        if (s_state.active_mode && now_us >= s_state.freeze_until_us) {
             s_state.acc_dx += dx;
             s_state.acc_dy += dy;
         }
@@ -814,6 +845,17 @@ static void input_poll_init(void)
     sw_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
     sw_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
     gpio_config(&sw_cfg);
+
+    // 2b. Left / Right click buttons (active-low with internal pull-up)
+    gpio_config_t btn_cfg = {};
+    btn_cfg.pin_bit_mask = (1ULL << PIN_BTN_LEFT) | (1ULL << PIN_BTN_RIGHT);
+    btn_cfg.mode = GPIO_MODE_INPUT;
+    btn_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    btn_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    btn_cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&btn_cfg);
+    ESP_LOGI(TAG, "Click buttons configured: LEFT=GPIO %d, RIGHT=GPIO %d (active-low)",
+             PIN_BTN_LEFT, PIN_BTN_RIGHT);
 
     // 3. ADC Oneshot setup for Joystick Y on GPIO 1 (Pin 38 on DevKitC-1, ADC1_CH0)
     adc_oneshot_unit_init_cfg_t unit_cfg = {};
@@ -848,77 +890,126 @@ static void input_poll_init(void)
     }
 }
 
+/* Debounced button: the raw level must be stable for BTN_DEBOUNCE_SAMPLES
+ * consecutive scans before the reported state changes (counter/integrator method). */
+typedef struct {
+    gpio_num_t pin;
+    uint8_t    hid_bit;
+    bool       stable_pressed;   // debounced state
+    uint8_t    count;            // consecutive samples disagreeing with stable state
+} debounced_btn_t;
+
+static debounced_btn_t s_click_btns[] = {
+    { PIN_BTN_LEFT,  HID_BTN_LEFT,  false, 0 },
+    { PIN_BTN_RIGHT, HID_BTN_RIGHT, false, 0 },
+};
+
+// Returns true when the debounced state changed this scan
+static bool debounce_update(debounced_btn_t *b)
+{
+    bool raw_pressed = (gpio_get_level(b->pin) == 0);   // active-low
+    if (raw_pressed == b->stable_pressed) {
+        b->count = 0;
+        return false;
+    }
+    if (++b->count >= BTN_DEBOUNCE_SAMPLES) {
+        b->stable_pressed = raw_pressed;
+        b->count = 0;
+        return true;
+    }
+    return false;
+}
+
 static void input_poll_task(void *arg)
 {
     int last_sw = 1;
+    uint32_t tick = 0;
+    TickType_t last_wake = xTaskGetTickCount();
 
     while (1) {
-        // 1. Poll Mode Switch (SW on GPIO 41)
-        int sw = gpio_get_level(PIN_JOY_SW);
-        bool toggled = (last_sw == 1 && sw == 0);
-        last_sw = sw;
-
-        // 2. Ensure power rail is high and poll Joystick Y on GPIO 1 via ADC1 Channel 0
-        gpio_set_level(PIN_JOY_VCC_GATE, 1);
-        int raw_y = 2048;
-        if (s_adc_handle != NULL) {
-            adc_oneshot_read(s_adc_handle, JOY_ADC_CHANNEL, &raw_y);
-        }
-
-        // True bidirectional scroll around calibrated center:
-        // Pushed UP   (diff > +350) -> Positive scroll (+1 to +3)
-        // Pushed DOWN (diff < -350) -> Negative scroll (-1 to -3)
-        // Center deadband (|diff| <= 350) -> 0
-        int8_t current_scroll = 0;
-        if (raw_y < 150) {
-            // Safety guard: if unpowered or disconnected, do not spam -3 scroll
-            current_scroll = 0;
-        } else {
-            int diff = raw_y - s_joy_center_y;
-            if (diff > 350) {
-                current_scroll = (int8_t)((diff - 350) / 300 + 1);
-                if (current_scroll > 3) current_scroll = 3;
-            } else if (diff < -350) {
-                current_scroll = (int8_t)((diff + 350) / 300 - 1);
-                if (current_scroll < -3) current_scroll = -3;
+        // ---- A. Click buttons: every scan (200 Hz) for low click latency ----
+        uint8_t buttons = 0;
+        bool btn_edge = false;
+        for (size_t i = 0; i < sizeof(s_click_btns) / sizeof(s_click_btns[0]); i++) {
+            if (debounce_update(&s_click_btns[i])) {
+                btn_edge = true;
+            }
+            if (s_click_btns[i].stable_pressed) {
+                buttons |= s_click_btns[i].hid_bit;
             }
         }
 
-        bool log_toggled = false;
-        bool active_now = true;
-
         portENTER_CRITICAL(&s_state_spinlock);
-        s_state.scroll_y = current_scroll;
-        s_state.raw_y = raw_y;
-        if (toggled) {
-            s_state.active_mode = !s_state.active_mode;
+        s_state.buttons = buttons;
+        if (btn_edge) {
+            // Freeze cursor briefly and discard motion already accumulated from the press jerk
+            s_state.freeze_until_us = esp_timer_get_time() + CLICK_FREEZE_US;
             s_state.acc_dx = 0;
             s_state.acc_dy = 0;
-            log_toggled = true;
-            active_now = s_state.active_mode;
         }
         portEXIT_CRITICAL(&s_state_spinlock);
 
-        // Safe console output OUTSIDE of the critical section
-        if (log_toggled) {
-            ESP_LOGI(TAG, "Mode toggled -> %s", active_now ? "ACTIVE AIR MOUSE" : "TYPING LOCKED");
+        if (btn_edge) {
+            ESP_LOGI(TAG, "Buttons -> L:%d R:%d",
+                     (buttons & HID_BTN_LEFT) ? 1 : 0, (buttons & HID_BTN_RIGHT) ? 1 : 0);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(20)); // 50 Hz
+        // ---- B. Mode switch + joystick: every 4th scan (50 Hz), unchanged behaviour ----
+        if ((tick++ % 4) == 0) {
+            // 1. Poll Mode Switch (SW on GPIO 41)
+            int sw = gpio_get_level(PIN_JOY_SW);
+            bool toggled = (last_sw == 1 && sw == 0);
+            last_sw = sw;
+
+            // 2. Poll Joystick Y on GPIO 1 via ADC1 Channel 0 (VCC gate is driven high once in init)
+            int raw_y = 2048;
+            if (s_adc_handle != NULL) {
+                adc_oneshot_read(s_adc_handle, JOY_ADC_CHANNEL, &raw_y);
+            }
+
+            // True bidirectional scroll around calibrated center:
+            // Pushed UP   (diff > +350) -> Positive scroll (+1 to +3)
+            // Pushed DOWN (diff < -350) -> Negative scroll (-1 to -3)
+            // Center deadband (|diff| <= 350) -> 0
+            int8_t current_scroll = 0;
+            if (raw_y < 150) {
+                // Safety guard: if unpowered or disconnected, do not spam -3 scroll
+                current_scroll = 0;
+            } else {
+                int diff = raw_y - s_joy_center_y;
+                if (diff > 350) {
+                    current_scroll = (int8_t)((diff - 350) / 300 + 1);
+                    if (current_scroll > 3) current_scroll = 3;
+                } else if (diff < -350) {
+                    current_scroll = (int8_t)((diff + 350) / 300 - 1);
+                    if (current_scroll < -3) current_scroll = -3;
+                }
+            }
+
+            bool log_toggled = false;
+            bool active_now = true;
+
+            portENTER_CRITICAL(&s_state_spinlock);
+            s_state.scroll_y = current_scroll;
+            s_state.raw_y = raw_y;
+            if (toggled) {
+                s_state.active_mode = !s_state.active_mode;
+                s_state.acc_dx = 0;
+                s_state.acc_dy = 0;
+                log_toggled = true;
+                active_now = s_state.active_mode;
+            }
+            portEXIT_CRITICAL(&s_state_spinlock);
+
+            // Safe console output OUTSIDE of the critical section
+            if (log_toggled) {
+                ESP_LOGI(TAG, "Mode toggled -> %s", active_now ? "ACTIVE AIR MOUSE" : "TYPING LOCKED");
+            }
+        }
+
+        vTaskDelayUntil(&last_wake, BTN_SCAN_TICKS); // 200 Hz fixed cadence (needs CONFIG_FREERTOS_HZ=1000)
     }
 }
-//             active_now = s_state.active_mode;
-//         }
-//         portEXIT_CRITICAL(&s_state_spinlock);
-
-//         // Safe console output OUTSIDE of the critical section (prevents kernel abort/reset!)
-//         if (log_toggled) {
-//             ESP_LOGI(TAG, "Mode toggled -> %s", active_now ? "ACTIVE AIR MOUSE" : "TYPING LOCKED");
-//         }
-
-//         vTaskDelay(pdMS_TO_TICKS(20)); // 50 Hz
-//     }
-// }
 
 /* =========================================================================
  * 8. SSD1306 128x64 OLED UI & FONT RENDERER (Core 1, Priority 2)
@@ -1077,6 +1168,10 @@ static void oled_ui_task(void *arg)
         oled_draw_str(fb, 0, 0, "CAMMI MOUSE");
         oled_draw_str(fb, 0, 84, snap.active_mode ? "ACTIVE" : "LOCKED");
 
+        // Click indicators (cols 68-79, between title and mode banner)
+        if (snap.buttons & HID_BTN_LEFT)  oled_draw_char(fb, 0, 68, 'L');
+        if (snap.buttons & HID_BTN_RIGHT) oled_draw_char(fb, 0, 74, 'R');
+
         // Top separator line
         for (int x = 0; x < OLED_WIDTH; x++) {
             fb[1 * OLED_WIDTH + x] |= 0x01;
@@ -1125,6 +1220,7 @@ static void oled_ui_task(void *arg)
 static void ble_hid_tx_task(void *arg)
 {
     uint32_t loop_count = 0;
+    uint8_t last_sent_buttons = 0;   // what the host currently believes is pressed
 
     while (1) {
         int32_t dx = 0, dy = 0;
@@ -1134,6 +1230,7 @@ static void ble_hid_tx_task(void *arg)
         bool active = false;
         uint32_t drdy = 0;
         uint8_t who = 0;
+        uint8_t buttons = 0;
 
         // Atomically consume accumulated cursor deltas at 100 Hz (10 ms)
         portENTER_CRITICAL(&s_state_spinlock);
@@ -1148,27 +1245,48 @@ static void ble_hid_tx_task(void *arg)
         active = s_state.active_mode;
         drdy   = s_state.drdy_count;
         who    = s_state.who_am_i;
+        buttons = s_state.buttons;
         portEXIT_CRITICAL(&s_state_spinlock);
 
         // Clamp cursor displacement to standard 8-bit signed range [-127, 127]
         int8_t report_dx = (dx > 127) ? 127 : ((dx < -127) ? -127 : (int8_t)dx);
         int8_t report_dy = (dy > 127) ? 127 : ((dy < -127) ? -127 : (int8_t)dy);
 
-        // Send BLE HID report when connected and mouse is active
-        if (active && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-            if (report_dx != 0 || report_dy != 0 || scroll != 0) {
-                ble_mouse_send_report(0, report_dx, report_dy, scroll);
+        // In TYPING LOCKED mode: no motion, no scroll, no clicks. Forcing buttons to 0
+        // also guarantees a RELEASE is sent if a button was held when the mode switched.
+        if (!active) {
+            report_dx = 0;
+            report_dy = 0;
+            scroll = 0;
+            buttons = 0;
+        }
+
+        bool connected = (s_conn_handle != BLE_HS_CONN_HANDLE_NONE);
+        if (!connected) {
+            last_sent_buttons = 0;   // a fresh connection starts with nothing pressed
+        } else {
+            bool buttons_changed = (buttons != last_sent_buttons);
+            bool has_motion = (report_dx != 0 || report_dy != 0 || scroll != 0);
+
+            // Send on motion OR on any button change (press and release both need a report)
+            if (has_motion || buttons_changed) {
+                if (ble_mouse_send_report(buttons, report_dx, report_dy, scroll)) {
+                    last_sent_buttons = buttons;
+                }
+                // If the notify failed, last_sent_buttons is unchanged, so the button
+                // change is retried on the next 10 ms cycle instead of being lost.
             }
         }
 
         // Telemetry log output every 250 ms (25 loops * 10 ms) for bench video demo
         if ((++loop_count % 25) == 0) {
-            ESP_LOGI(TAG, "[TELEMETRY] Mode:%s | BLE:%s | IMU:0x%02X DRDY:%lu | Pitch:%+6.1f Roll:%+6.1f | dX:%+ld dY:%+ld | Scroll:%+d (ADC_Y:%d)",
+            ESP_LOGI(TAG, "[TELEMETRY] Mode:%s | BLE:%s | IMU:0x%02X DRDY:%lu | Pitch:%+6.1f Roll:%+6.1f | dX:%+ld dY:%+ld | Scroll:%+d (ADC_Y:%d) | Btn L:%d R:%d",
                      active ? "ACTIVE" : "LOCKED",
-                     (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) ? "CONNECTED" : "ADVERTISING",
+                     connected ? "CONNECTED" : "ADVERTISING",
                      who, (unsigned long)drdy,
                      pitch, roll,
-                     (long)dx, (long)dy, (int)scroll, (int)raw_y_val);
+                     (long)dx, (long)dy, (int)scroll, (int)raw_y_val,
+                     (buttons & HID_BTN_LEFT) ? 1 : 0, (buttons & HID_BTN_RIGHT) ? 1 : 0);
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
