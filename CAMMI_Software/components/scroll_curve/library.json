@@ -1,0 +1,11 @@
+{
+  "name": "scroll_curve",
+  "version": "0.1.0",
+  "description": "Hardware-free joystick-to-scroll mapping. This manifest is only used by the PlatformIO 'native' test env; ESP-IDF builds use CMakeLists.txt.",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "srcFilter": ["+<scroll_curve.c>"],
+    "includeDir": "include"
+  }
+}
